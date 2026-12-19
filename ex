@@ -1,170 +1,167 @@
-package change
+package main
 
 import (
+	"errors"
 	"fmt"
-	"strconv"
+	"math/bits"
+	"math/rand"
+	"time"
 )
 
 var Base62Chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+var charIndex [256]int
 
-// 固定10位长度
 const FixedLength = 10
+const pow62_9 uint64 = 13537086546263552
+const M uint64 = 61 * pow62_9 // MaxBase62Capacity
 
-// 10位Base62编码空间（首字符不为'0'）
-// 首字符：61种可能（排除'0'），后9位：62^9种可能
-// 总容量：61 × 62^9 ≈ 8.26 × 10^17
-const MaxBase62Capacity = 61 * 62 * 62 * 62 * 62 * 62 * 62 * 62 * 62 * 62
+// 仿射参数 a,b；要求 gcd(a,M) = 1
+const a uint64 = 5701
+const b uint64 = 0x9e3779b9
 
-// 主编码函数 - 兼容5-20位数字，10位固定长度，优化版
-func EncodeNumber(num int64) string {
-	// 第一步：生成高质量哈希值
-	hashValue := generateOptimizedHash(num)
+var aInv uint64
+var bMod uint64
 
-	// 第二步：映射到Base62空间（首字符不为'0'）
-	mappedValue := mapToBase62Space(hashValue)
+func init() {
+	for i := range charIndex {
+		charIndex[i] = -1
+	}
+	for idx, c := range Base62Chars {
+		charIndex[c] = idx
+	}
 
-	// 第三步：转换为10位Base62编码（确保首位不为'0'）
-	finalCode := toOptimizedBase62(mappedValue, FixedLength)
+	bMod = b % M
 
-	return finalCode
+	// 迭代扩展欧几里得
+	oldR, r := int64(a), int64(M)
+	oldS, s := int64(1), int64(0)
+	for r != 0 {
+		q := oldR / r
+		oldR, r = r, oldR-q*r
+		oldS, s = s, oldS-q*s
+	}
+	if oldR != 1 {
+		panic("bad param: gcd(a, M) != 1, affine transform not invertible")
+	}
+	aInv = uint64((oldS%int64(M) + int64(M)) % int64(M))
 }
 
-// 优化的哈希函数 - 使用更好的混合策略
-// 基于MurmurHash3的64位变体，针对数字输入优化
-func generateOptimizedHash(num int64) uint64 {
-	// 获取数字位数
-	numStr := strconv.FormatInt(num, 10)
-	numLen := len(numStr)
-
-	// 使用大质数进行初始混合
-	const m1 uint64 = 0xc6a4a7935bd1e995
-	const m2 uint64 = 0x9e3779b97f4a7c15
-	const r1 uint64 = 47
-	const r2 uint64 = 31
-
-	// 将int64转换为uint64进行处理
-	h := uint64(num)
-
-	// 第一层：乘以大质数并混合位数信息
-	h ^= uint64(numLen) * m1
-	h *= m1
-	h ^= h >> r1
-	h *= m1
-
-	// 第二层：使用数字的不同部分进行混合
-	part1 := uint64(num % 10000)
-	part2 := uint64((num / 10000) % 10000)
-	part3 := uint64((num / 100000000) % 10000)
-	part4 := uint64((num / 1000000000000) % 10000)
-
-	h ^= part1
-	h *= m1
-	h ^= part2 << 16
-	h *= m1
-	h ^= part3 << 32
-	h *= m1
-	h ^= part4 << 48
-	h *= m1
-
-	// 第三层：最终混合
-	h ^= h >> r2
-	h *= m2
-	h ^= h >> r1
-
-	// 第四层：添加位数相关的偏移
-	h += uint64(numLen) * 0x517cc1b727220a95
-
-	// 第五层：最终扰动
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
-	h *= 0xc4ceb9fe1a85ec53
-	h ^= h >> 33
-
-	return h
+// mulMod 高速模乘
+// 前提：mod < 2^64，x, y < mod；此时 hi < mod，bits.Div64 安全
+func mulMod(x, y, mod uint64) uint64 {
+	x %= mod
+	y %= mod
+	hi, lo := bits.Mul64(x, y)
+	_, rem := bits.Div64(hi, lo, mod)
+	return rem
 }
 
-// 映射哈希值到Base62编码空间（首字符不为'0'）
-// 将uint64值映射到 [0, MaxBase62Capacity) 范围
-// MaxBase62Capacity = 61 * 62^9 ≈ 8.26 × 10^17
-func mapToBase62Space(hashValue uint64) uint64 {
-	// 使用模运算映射到有效空间
-	// MaxBase62Capacity = 825762623322076672 (在uint64范围内)
-	const base62Capacity uint64 = 825762623322076672
-
-	// 为了更好的分布，使用高位和低位组合
-	high := hashValue >> 32
-	low := hashValue & 0xFFFFFFFF
-
-	// 组合高位和低位，使用黄金比例常数进行混合
-	combined := (high ^ low) * 0x9e3779b9
-	combined ^= hashValue // 再次混合原始值
-
-	// 映射到有效空间
-	mapped := combined % base62Capacity
-
-	return mapped
+// permute 正向仿射混淆: y = (a*x + b) mod M
+func permute(x uint64) (uint64, error) {
+	if x >= M {
+		return 0, errors.New("x out of range")
+	}
+	ax := mulMod(a, x, M)
+	return (ax + bMod) % M, nil
 }
 
-// 优化的Base62编码 - 直接生成首位不为'0'的编码
-// 将值映射到 [0, MaxBase62Capacity) 并直接编码，确保首位不为'0'
-// 编码方式：value = firstCharIndex * 62^9 + remainingValue
-// 其中 firstCharIndex 范围 [0, 61)，对应字符索引 [1, 61]（排除'0'）
-// remainingValue 范围 [0, 62^9)
-func toOptimizedBase62(value uint64, length int) string {
+// inversePermute 逆变换: x = aInv * (y - b) mod M
+func inversePermute(y uint64) (uint64, error) {
+	yb := (y + M - bMod) % M
+	return mulMod(aInv, yb, M), nil
+}
+
+// EncodeNumber 原始数字 → 10 位 base62，首位非 0
+func EncodeNumber(num uint64) (string, error) {
+	if num >= M {
+		return "", errors.New("num exceed max capacity")
+	}
+	scrambled, err := permute(num)
+	if err != nil {
+		return "", err
+	}
+
+	buf := make([]byte, FixedLength)
+	firstIdx := scrambled / pow62_9
+	rem := scrambled % pow62_9
+
+	buf[0] = Base62Chars[firstIdx+1]
 	base := uint64(len(Base62Chars))
-	result := make([]byte, length)
-
-	// 计算 62^9
-	const base9Power uint64 = 62 * 62 * 62 * 62 * 62 * 62 * 62 * 62 * 62 // 62^9 = 13,537,086,546,263,552
-
-	// 分解值：value = firstCharIndex * 62^9 + remainingValue
-	remainingValue := value % base9Power        // 后9位的值 [0, 62^9)
-	firstCharIndex := (value / base9Power) % 61 // 首字符索引 [0, 61)
-
-	// 首字符索引转换为实际字符索引（1-61，排除'0'）
-	result[0] = Base62Chars[firstCharIndex+1] // +1 跳过'0'
-
-	// 从右向左填充后9位
-	temp := remainingValue
-	for i := length - 1; i >= 1; i-- {
-		result[i] = Base62Chars[temp%base]
-		temp = temp / base
+	for i := 9; i >= 1; i-- {
+		buf[i] = Base62Chars[rem%base]
+		rem /= base
 	}
-
-	return string(result)
+	return string(buf), nil
 }
 
-// 验证函数：检查编码的唯一性和正确性
-func ValidateEncoding(numbers []int64) (bool, map[int64]string) {
-	usedCodes := make(map[string]int64)
-	results := make(map[int64]string)
-	allValid := true
-	for _, num := range numbers {
-		encoded := EncodeNumber(num)
-		results[num] = encoded
-		// 检查长度
-		if len(encoded) != FixedLength {
-			fmt.Printf("长度错误: 数字 %d → %s (长度: %d, 期望: %d)\n",
-				num, encoded, len(encoded), FixedLength)
-			allValid = false
-			continue
-		}
-		// 检查首位
-		if encoded[0] == '0' {
-			fmt.Printf("首位为0: 数字 %d → %s\n", num, encoded)
-			allValid = false
-			continue
-		}
-		// 检查唯一性
-		if existingNum, exists := usedCodes[encoded]; exists {
-			fmt.Printf("编码冲突: 数字 %d 和 %d 都生成 %s\n", existingNum, num, encoded)
-			allValid = false
-			continue
-		}
-
-		usedCodes[encoded] = num
+// DecodeString 10 位 base62 → 原始数字
+func DecodeString(s string) (uint64, error) {
+	if len(s) != FixedLength {
+		return 0, errors.New("invalid length")
+	}
+	if s[0] == '0' {
+		return 0, errors.New("first char cannot be '0'")
+	}
+	fIdx := charIndex[s[0]]
+	if fIdx < 0 {
+		return 0, errors.New("invalid base62 char")
+	}
+	firstIdx := fIdx - 1
+	if firstIdx < 0 || firstIdx >= 61 {
+		return 0, errors.New("first char out of allowed range")
 	}
 
-	return allValid, results
+	val := firstIdx * pow62_9
+	base := uint64(len(Base62Chars))
+	for i := 1; i < FixedLength; i++ {
+		c := s[i]
+		ci := charIndex[c]
+		if ci < 0 {
+			return 0, errors.New("invalid base62 char")
+		}
+		val = (mulMod(val, base, M) + uint64(ci)) % M
+	}
+
+	orig, err := inversePermute(val)
+	if err != nil {
+		return 0, err
+	}
+	return orig, nil
+}
+
+func main() {
+	// 基础边界测试
+	baseCases := []uint64{0, 1, 2, 100, 999999, M - 1}
+	for _, n := range baseCases {
+		code, err := EncodeNumber(n)
+		if err != nil {
+			fmt.Println("encode err:", n, err)
+			continue
+		}
+		back, err := DecodeString(code)
+		if err != nil {
+			fmt.Println("decode err:", code, err)
+			continue
+		}
+		fmt.Printf("num:%d → code:%s → back:%d, match:%v\n", n, code, back, n == back)
+	}
+
+	// 随机压力测试
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	const N = 10000
+	fail := 0
+	for i := 0; i < N; i++ {
+		n := rng.Uint64() % M
+		code, err := EncodeNumber(n)
+		if err != nil {
+			fail++
+			continue
+		}
+		back, err := DecodeString(code)
+		if err != nil || back != n {
+			fail++
+			fmt.Printf("FAIL: %d -> %s -> %d\n", n, code, back)
+		}
+	}
+	fmt.Printf("\nrandom test: %d cases, fail = %d\n", N, fail)
 }
